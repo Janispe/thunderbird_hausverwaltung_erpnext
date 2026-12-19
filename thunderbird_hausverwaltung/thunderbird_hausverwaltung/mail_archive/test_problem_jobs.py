@@ -10,6 +10,8 @@ import frappe
 from frappe.utils import background_jobs
 from rq import Queue
 
+from thunderbird_hausverwaltung import hooks
+
 from . import problem_jobs as jobs
 from . import problems
 
@@ -79,6 +81,34 @@ class TestProblemJobs(TestCase):
 		frappe.db.rollback()
 		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
 
+	def daily(self):
+		self.assertEqual(hooks.scheduler_events["daily"], [f"{jobs.__name__}.request_check"])
+		frappe.get_attr(hooks.scheduler_events["daily"][0])()
+
+	def test_daily_without_backlog(self):
+		self.daily()
+		self.assertEqual(self.queue.count, 0)
+		frappe.db.commit()
+		self.assertEqual(self.queue.count, 1)
+		self.assertEqual(self.run_next(lambda: sync([FINDING]))["created"], 1)
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+
+	def test_daily_during_event_job(self):
+		def event():
+			with jobs._connection():
+				self.daily()
+				frappe.db.commit()
+			return sync([FINDING])
+
+		problems.enqueue_archive_problem_check()
+		frappe.db.commit()
+		self.run_next(event)
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		self.assertEqual(self.queue.count, 1)
+		self.assertEqual(self.run_next(lambda: sync([]))["resolved"], 1)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+
 	def test_follow_up_and_recovery(self):
 		def change():
 			with jobs._connection():
@@ -92,7 +122,7 @@ class TestProblemJobs(TestCase):
 		self.assertEqual(self.queue.count, 1)
 		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
 		self.queue.empty()
-		jobs.recover_requests()
+		self.daily()
 		frappe.db.commit()
 		self.assertEqual(self.queue.count, 1)
 		self.assertEqual(self.run_next(lambda: sync([]))["resolved"], 1)
@@ -214,8 +244,9 @@ class TestProblemJobs(TestCase):
 		self.assertEqual(self.queue.count, 0)
 		with jobs._connection():
 			self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
-		jobs.recover_requests()
-		jobs.recover_requests()
+		self.daily()
+		frappe.db.commit()
+		self.daily()
 		frappe.db.commit()
 		self.assertEqual(self.queue.count, 1)
 		self.run_next(lambda: sync([FINDING]))
@@ -242,15 +273,15 @@ class TestProblemJobs(TestCase):
 		self.assertIsInstance(logs.records[0].exc_info[1], TimeoutError)
 		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
 		self.assertEqual(self.queue.count, 0)
-		jobs.recover_requests()
-		jobs.recover_requests()
+		self.daily()
+		frappe.db.commit()
+		self.daily()
 		frappe.db.commit()
 		self.assertEqual(self.queue.count, 1)
 
 	def test_recovery_failure_does_not_commit_other_callbacks(self):
-		jobs.request_check()
 		frappe.db.after_commit.add(lambda: sync([FINDING]))
-		jobs.recover_requests()
+		self.daily()
 		later = Mock()
 		frappe.db.after_commit.add(later)
 		with patch.object(jobs, "get_queue", side_effect=ConnectionError), self.assertLogs(jobs.__name__):

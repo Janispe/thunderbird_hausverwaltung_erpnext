@@ -42,6 +42,7 @@ def _lock(purpose):
 
 
 def request_check():
+	"""Events and the daily sweep wake the same worker, including any orphaned requests."""
 	db = frappe.local.db
 	token = getattr(db, "_archive_request", None)
 	if not token:
@@ -62,12 +63,7 @@ def request_check():
 	)
 
 
-def recover_requests():
-	"""Revisit committed work after a lost queue entry or an interrupted worker."""
-	frappe.db.after_commit.add(_dispatch_after_commit)
-
-
-def _dispatch_after_commit(token=None):
+def _dispatch_after_commit(token):
 	# SQL has already committed. Let unrelated callbacks run even if a queue
 	# or database connection fails. Only the worker acknowledges requests.
 	try:
@@ -79,7 +75,7 @@ def _dispatch_after_commit(token=None):
 
 def _dispatch(token):
 	with _connection(), _lock("dispatch"):
-		if not frappe.db.exists(REQUEST, token or {}):
+		if not frappe.db.exists(REQUEST, token):
 			return
 		# Only an item still waiting in the actual queue covers this commit.
 		# A popped job may already have taken its snapshot. Never reuse its ID.
