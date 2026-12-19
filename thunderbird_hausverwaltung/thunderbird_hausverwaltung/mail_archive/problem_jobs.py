@@ -1,5 +1,6 @@
 """Transactional wakeups for the site-wide archive check."""
 
+import logging
 import time
 from contextlib import contextmanager
 from uuid import uuid4
@@ -12,6 +13,7 @@ METHOD = f"{__package__}.problems.check_archive_problems"
 REQUEST = "Mail Archive Check Request"
 PREFIX = "mail-archive-check-"
 ATTEMPTS = 3
+LOCK_TIMEOUT = 30
 
 
 @contextmanager
@@ -31,7 +33,7 @@ def _connection():
 def _lock(purpose):
 	# MariaDB connection locks survive transaction boundaries and die with the connection.
 	key = f"{frappe.conf.db_name}:archive:{purpose}"
-	if frappe.db.sql("select get_lock(%s, 30)", key)[0][0] != 1:
+	if frappe.db.sql("select get_lock(%s, %s)", (key, LOCK_TIMEOUT))[0][0] != 1:
 		raise TimeoutError(f"Archive check {purpose} lock unavailable")
 	try:
 		yield
@@ -50,7 +52,7 @@ def request_check():
 
 		db.before_commit.add(clear)
 		db.after_rollback.add(clear)
-		db.after_commit.add(lambda: _dispatch(token))
+		db.after_commit.add(lambda: _dispatch_after_commit(token))
 
 	# Savepoint rollback undoes SQL but leaves Frappe callbacks registered.
 	db.sql(
@@ -62,10 +64,20 @@ def request_check():
 
 def recover_requests():
 	"""Revisit committed work after a lost queue entry or an interrupted worker."""
-	frappe.db.after_commit.add(_dispatch)
+	frappe.db.after_commit.add(_dispatch_after_commit)
 
 
-def _dispatch(token=None):
+def _dispatch_after_commit(token=None):
+	# SQL has already committed. Let unrelated callbacks run even if a queue
+	# or database connection fails. Only the worker acknowledges requests.
+	try:
+		_dispatch(token)
+	except Exception:
+		# Use the process log, never a database write in the caller's new transaction.
+		logging.getLogger(__name__).exception("Archive check dispatch failed. Pending requests retained")
+
+
+def _dispatch(token):
 	with _connection(), _lock("dispatch"):
 		if not frappe.db.exists(REQUEST, token or {}):
 			return

@@ -203,12 +203,66 @@ class TestProblemJobs(TestCase):
 		self.assertEqual(result["updated"], 1)
 		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 1)
 
-	def test_queue_outage_and_failed_check(self):
+	def assert_dispatch_recovery(self, failure, error):
 		jobs.request_check()
-		with patch.object(frappe, "enqueue", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+		later = Mock()
+		frappe.db.after_commit.add(later)
+		with failure, self.assertLogs(jobs.__name__, level="ERROR") as logs:
 			frappe.db.commit()
-		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		later.assert_called_once_with()
+		self.assertIsInstance(logs.records[0].exc_info[1], error)
+		self.assertEqual(self.queue.count, 0)
+		with jobs._connection():
+			self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
 		jobs.recover_requests()
+		jobs.recover_requests()
+		frappe.db.commit()
+		self.assertEqual(self.queue.count, 1)
+		self.run_next(lambda: sync([FINDING]))
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+
+	def test_queue_outage_preserves_commit(self):
+		failure = patch.object(frappe, "enqueue", side_effect=ConnectionError)
+		self.assert_dispatch_recovery(failure, ConnectionError)
+
+	def test_database_outage_preserves_commit(self):
+		failure = patch.object(frappe, "connect", side_effect=ConnectionError)
+		self.assert_dispatch_recovery(failure, ConnectionError)
+
+	def test_dispatch_lock_timeout_preserves_commit(self):
+		# Advisory locks remain held across commit on the caller's connection.
+		key = f"{frappe.conf.db_name}:archive:dispatch"
+		self.assertEqual(frappe.db.sql("select get_lock(%s, 0)", key)[0][0], 1)
+		later = Mock(side_effect=lambda: frappe.db.sql("select release_lock(%s)", key))
+		jobs.request_check()
+		frappe.db.after_commit.add(later)
+		with patch.object(jobs, "LOCK_TIMEOUT", 0), self.assertLogs(jobs.__name__, level="ERROR") as logs:
+			frappe.db.commit()
+		later.assert_called_once_with()
+		self.assertIsInstance(logs.records[0].exc_info[1], TimeoutError)
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		self.assertEqual(self.queue.count, 0)
+		jobs.recover_requests()
+		jobs.recover_requests()
+		frappe.db.commit()
+		self.assertEqual(self.queue.count, 1)
+
+	def test_recovery_failure_does_not_commit_other_callbacks(self):
+		jobs.request_check()
+		frappe.db.after_commit.add(lambda: sync([FINDING]))
+		jobs.recover_requests()
+		later = Mock()
+		frappe.db.after_commit.add(later)
+		with patch.object(jobs, "get_queue", side_effect=ConnectionError), self.assertLogs(jobs.__name__):
+			frappe.db.commit()
+		later.assert_called_once_with()
+		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 1)
+		with jobs._connection():
+			self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 0)
+			self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+
+	def test_failed_check_retains_request(self):
+		jobs.request_check()
 		frappe.db.commit()
 
 		def fail():
