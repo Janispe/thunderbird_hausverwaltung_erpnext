@@ -402,3 +402,44 @@ class TestProblemJobs(TestCase):
 			self.assertEqual(frappe.session.user, "Guest")
 		finally:
 			frappe.set_user(user)
+
+	def test_follow_up_survives_run_lock_timeout(self):
+		def first_check():
+			owner = frappe.db.sql("select connection_id()")[0][0]
+			with jobs._connection():
+				key = f"{frappe.conf.db_name}:archive:run"
+				writer, holder = frappe.db.sql("select connection_id(), is_used_lock(%s)", key)[0]
+				self.assertNotEqual(writer, owner)
+				self.assertEqual(holder, owner)
+				jobs.request_check()
+				frappe.db.commit()
+				later.extend(set(frappe.get_all(jobs.REQUEST, pluck="name")) - initial)
+			self.assertEqual(len(later), 1)
+			self.assertEqual(self.queue.count, 1)
+			with self.assertRaisesRegex(TimeoutError, "run lock unavailable"):
+				self.run_next(lambda: self.fail("contending job reached the check"))
+			self.assertEqual(self.queue.count, 0)
+			return sync([FINDING])
+
+		jobs.request_check()
+		frappe.db.commit()
+		initial = set(frappe.get_all(jobs.REQUEST, pluck="name"))
+		later = []
+		with patch.object(jobs, "LOCK_TIMEOUT", 0):
+			self.assertEqual(self.run_next(first_check)["created"], 1)
+			frappe.db.rollback()
+			self.assertEqual(frappe.get_all(jobs.REQUEST, pluck="name"), later)
+			self.assertEqual(self.queue.count, 1)
+			self.assertEqual(self.run_next(lambda: sync([]))["resolved"], 1)
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+		self.assertEqual(self.queue.count, 0)
+		self.assertEqual(frappe.db.get_value(PROBLEM, {"quelle": SOURCE}, "status"), "Behoben")
+
+	def test_incomplete_check_does_not_schedule_itself(self):
+		jobs.request_check()
+		frappe.db.commit()
+		result = self.run_next(lambda: {"status": "incomplete", "detected": 0})
+		self.assertEqual(result["status"], "incomplete")
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		self.assertEqual(self.queue.count, 0)

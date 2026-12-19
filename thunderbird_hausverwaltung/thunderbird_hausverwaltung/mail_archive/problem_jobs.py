@@ -63,7 +63,7 @@ def request_check():
 	)
 
 
-def _dispatch_after_commit(token):
+def _dispatch_after_commit(token=None):
 	# SQL has already committed. Let unrelated callbacks run even if a queue
 	# or database connection fails. Only the worker acknowledges requests.
 	try:
@@ -75,7 +75,7 @@ def _dispatch_after_commit(token):
 
 def _dispatch(token):
 	with _connection(), _lock("dispatch"):
-		if not frappe.db.exists(REQUEST, token):
+		if not frappe.db.exists(REQUEST, token if token is not None else {}):
 			return
 		# Only an item still waiting in the actual queue covers this commit.
 		# A popped job may already have taken its snapshot. Never reuse its ID.
@@ -138,4 +138,10 @@ def run_check(check, *, requested):
 			else:
 				# Never retry an ambiguous commit or an after-commit failure.
 				frappe.db.commit()
-				return result
+				break
+
+	# A later job may have timed out waiting for our lock. Only after releasing
+	# it can we safely wake a replacement without racing the same timeout.
+	if result["status"] == "ok":
+		_dispatch_after_commit()
+	return result
