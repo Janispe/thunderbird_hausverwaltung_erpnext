@@ -6,7 +6,6 @@ from uuid import uuid4
 
 import frappe
 from frappe.utils.background_jobs import create_job_id, get_queue
-from pymysql import MySQLError
 from rq import get_current_job
 
 METHOD = f"{__package__}.problems.check_archive_problems"
@@ -91,12 +90,18 @@ def standalone(archive_request):
 
 
 def _conflict(exc):
+	if isinstance(exc, frappe.UniqueValidationError) and exc.args[:1] == ("Hausverwaltung Problem",):
+		cause = exc.args[-1]
+		return (
+			isinstance(cause, Exception)
+			and cause.args[:1] == (1062,)
+			and str(cause.args[-1]).endswith("'problem_schluessel'")
+		)
 	if isinstance(exc, (frappe.QueryDeadlockError, frappe.QueryTimeoutError)):
 		exc = exc.__cause__
-	if isinstance(exc, frappe.UniqueValidationError) and exc.args[0] == "Hausverwaltung Problem":
-		exc = exc.args[-1]
-		return isinstance(exc, MySQLError) and exc.args[0] == 1062 and "problem_schluessel" in str(exc)
-	return isinstance(exc, MySQLError) and exc.args[0] in (1020, 1205, 1213)
+	elif not isinstance(exc, (frappe.db.OperationalError, frappe.db.InternalError)):
+		return False
+	return bool(exc and exc.args and exc.args[0] in (1020, 1205, 1213))
 
 
 def run_check(check, *, requested):

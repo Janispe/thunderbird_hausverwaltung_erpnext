@@ -8,7 +8,6 @@ from uuid import uuid4
 
 import frappe
 from frappe.utils import background_jobs
-from pymysql import OperationalError
 from rq import Queue
 
 from . import problem_jobs as jobs
@@ -155,7 +154,7 @@ class TestProblemJobs(TestCase):
 		jobs.request_check()
 		frappe.db.commit()
 		for code in (1020, 1205, 1213):
-			check = Mock(side_effect=OperationalError(code, "conflict"))
+			check = Mock(side_effect=frappe.db.OperationalError(code, "conflict"))
 			with patch.object(jobs, "time"), self.assertRaises(RuntimeError) as error:
 				jobs.run_check(check, requested=True)
 			self.assertEqual(error.exception.__cause__.args[0], code)
@@ -176,10 +175,55 @@ class TestProblemJobs(TestCase):
 			jobs.request_check()
 			problems.check_archive_problems()
 			job.kwargs["method"] = "scheduler"
-			check.side_effect = OperationalError(1020, "conflict")
-			with self.assertRaises(OperationalError):
+			check.side_effect = frappe.db.OperationalError(1020, "conflict")
+			with self.assertRaises(frappe.db.OperationalError):
 				problems.check_archive_problems()
 			self.assertEqual(check.call_count, 2)
 			self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
 			frappe.db.rollback(save_point="caller")
 			self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+
+	def test_concurrent_insert(self):
+		reads = []
+		get_all = frappe.get_all
+
+		def insert_after_lookup(doctype, *args, **kwargs):
+			rows = get_all(doctype, *args, **kwargs)
+			if doctype == PROBLEM and "problem_schluessel" in kwargs.get("filters", {}):
+				reads.append(len(rows))
+				if len(reads) == 1:
+					with jobs._connection():
+						sync([FINDING])
+						frappe.db.commit()
+			return rows
+
+		with patch.object(frappe, "get_all", side_effect=insert_after_lookup):
+			result = jobs.run_check(lambda: sync([FINDING]), requested=False)
+		self.assertEqual(reads, [0, 0, 1])
+		self.assertEqual(result["updated"], 1)
+		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 1)
+
+	def test_queue_outage_and_failed_check(self):
+		jobs.request_check()
+		with patch.object(frappe, "enqueue", side_effect=ConnectionError), self.assertRaises(ConnectionError):
+			frappe.db.commit()
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		jobs.recover_requests()
+		frappe.db.commit()
+
+		def fail():
+			sync([FINDING])
+			raise ValueError("unrelated failure")
+
+		with self.assertRaises(ValueError):
+			self.run_next(fail)
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 0)
+		self.assertEqual(self.queue.count, 0)
+
+	def test_unique_errors_are_scoped(self):
+		from pymysql import IntegrityError
+
+		for doctype, field in ((PROBLEM, "other"), ("Other", "problem_schluessel")):
+			error = frappe.UniqueValidationError(doctype, "test", IntegrityError(1062, f"key '{field}'"))
+			self.assertFalse(jobs._conflict(error))
