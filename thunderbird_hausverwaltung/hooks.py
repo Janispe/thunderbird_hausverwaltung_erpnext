@@ -112,6 +112,6 @@ scheduler_events = {
 		"thunderbird_hausverwaltung.thunderbird_hausverwaltung.integrations.thunderbird_bridge.cleanup_commands",
 	],
 	"daily": [
-		"thunderbird_hausverwaltung.thunderbird_hausverwaltung.mail_archive.problems.check_archive_problems",
+		"thunderbird_hausverwaltung.thunderbird_hausverwaltung.mail_archive.problem_jobs.request_check",
 	],
 }
