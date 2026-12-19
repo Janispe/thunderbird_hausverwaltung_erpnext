@@ -193,7 +193,15 @@ def _missing_property_folder_finding(immobilie: str, *, tenant_root: bool) -> di
 	)
 
 
-def check_archive_problems() -> dict[str, Any]:
+def check_archive_problems(*, archive_request: bool = False) -> dict[str, Any]:
+	from . import problem_jobs
+
+	if problem_jobs.standalone(archive_request):
+		return problem_jobs.run_check(_check_once, requested=archive_request)
+	return _check_once()
+
+
+def _check_once() -> dict[str, Any]:
 	"""Check property roots and tenant-folder contract mappings against current ERP data."""
 	if not frappe.db.table_exists("Hausverwaltung Problem"):
 		return {"status": "problem-doctype-missing", "detected": 0}
@@ -523,10 +531,6 @@ def enqueue_archive_problem_check(doc: Any | None = None, method: str | None = N
 	del doc, method
 	if frappe.flags.in_install or frappe.flags.in_migrate:
 		return
-	frappe.enqueue(
-		"thunderbird_hausverwaltung.thunderbird_hausverwaltung.mail_archive.problems.check_archive_problems",
-		queue="short",
-		job_id=f"mail-archive-problems::{frappe.local.site}",
-		deduplicate=True,
-		enqueue_after_commit=True,
-	)
+	from .problem_jobs import request_check
+
+	request_check()

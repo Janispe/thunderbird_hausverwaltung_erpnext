@@ -1,0 +1,12 @@
+{
+ "doctype": "DocType",
+ "name": "Mail Archive Check Request",
+ "module": "Thunderbird Hausverwaltung",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "creation": "2026-12-19 00:00:00.000000",
+ "modified": "2026-12-19 00:00:00.000000",
+ "fields": [],
+ "permissions": [],
+ "track_changes": 0
+}
