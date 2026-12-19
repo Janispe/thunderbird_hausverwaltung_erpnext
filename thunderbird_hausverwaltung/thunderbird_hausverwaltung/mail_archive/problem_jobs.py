@@ -74,8 +74,10 @@ def _dispatch(token=None):
 		queue = get_queue("short")
 		prefix = create_job_id(PREFIX)
 		for job_id in queue.get_job_ids():
-			if job_id.startswith(prefix) and queue.fetch_job(job_id):
-				return
+			if job_id.startswith(prefix):
+				job = queue.fetch_job(job_id)
+				if job and job.get_status() == "queued":
+					return
 		frappe.enqueue(METHOD, queue="short", job_id=PREFIX + uuid4().hex, archive_request=True)
 
 
@@ -89,7 +91,7 @@ def standalone(archive_request):
 	return job.id == create_job_id(f"mail-archive-problems::{frappe.local.site}")
 
 
-def _conflict(exc):
+def is_conflict(exc):
 	if isinstance(exc, frappe.UniqueValidationError) and exc.args[:1] == ("Hausverwaltung Problem",):
 		cause = exc.args[-1]
 		return (
@@ -106,9 +108,12 @@ def _conflict(exc):
 
 def run_check(check, *, requested):
 	with _connection(), _lock("run"):
+		# A retry recomputes findings, but never expands this job's acknowledgement set.
+		tokens = None
 		for attempt in range(ATTEMPTS):
 			try:
-				tokens = frappe.get_all(REQUEST, pluck="name", order_by=None, limit_page_length=0)
+				if tokens is None:
+					tokens = frappe.get_all(REQUEST, pluck="name", order_by=None, limit_page_length=0)
 				if requested and not tokens:
 					return {"status": "coalesced", "detected": 0}
 				result = check()
@@ -116,7 +121,7 @@ def run_check(check, *, requested):
 					frappe.db.delete(REQUEST, {"name": ["in", tokens]})
 			except Exception as exc:
 				frappe.db.rollback()
-				if not _conflict(exc):
+				if not is_conflict(exc):
 					raise
 				if attempt + 1 == ATTEMPTS:
 					# Do not multiply this budget by Frappe's whole-job retries.

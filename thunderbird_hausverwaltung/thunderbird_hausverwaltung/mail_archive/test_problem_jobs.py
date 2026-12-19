@@ -226,4 +226,94 @@ class TestProblemJobs(TestCase):
 
 		for doctype, field in ((PROBLEM, "other"), ("Other", "problem_schluessel")):
 			error = frappe.UniqueValidationError(doctype, "test", IntegrityError(1062, f"key '{field}'"))
-			self.assertFalse(jobs._conflict(error))
+			self.assertFalse(jobs.is_conflict(error))
+
+	def test_sync_conflict_keeps_caller_work(self):
+		from . import sync as account_sync
+
+		account = Mock(initial_sync_completed=False, tag_sync_completed=True)
+		provider = Mock()
+		frappe.db.savepoint("outside")
+		sync([FINDING])
+
+		def partial_check():
+			frappe.db.delete(PROBLEM, {"quelle": SOURCE})
+			raise frappe.db.OperationalError(1020, "conflict")
+
+		with (
+			patch.object(frappe, "get_doc", return_value=account),
+			patch.object(frappe, "log_error") as log,
+			patch.object(account_sync, "get_provider", return_value=provider),
+			patch.object(account_sync, "sync_folder_records", return_value={"folders": []}),
+			patch.object(account_sync, "build_tag_context"),
+			patch.object(account_sync, "_initial_sync", return_value=(0, [], True, "")) as initial,
+			patch.object(problems, "_check_once", side_effect=partial_check),
+		):
+			account_sync.sync_account("synthetic")
+		provider.list_mailboxes.assert_called_once()
+		initial.assert_called_once()
+		log.assert_called_once()
+		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 1)
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		frappe.db.rollback(save_point="outside")
+		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 0)
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+
+	def test_recompute_full_archive_after_change(self):
+		original = problems.sync_detected_problems
+		observed = []
+
+		def collect(source, findings):
+			self.assertEqual(source, problems.PROBLEM_SOURCE)
+			missing = [row for row in findings if row["key"] == "source-account:ionos-missing"]
+			observed.append(len(missing))
+			if len(observed) == 1:
+				with jobs._connection():
+					jobs.request_check()
+					frappe.db.commit()
+			return original(SOURCE, missing)
+
+		exists = type(frappe.local.db).exists
+
+		def enabled(db, doctype, *args, **kwargs):
+			if doctype == "Mail Filing Source Account":
+				return bool(observed)
+			return exists(db, doctype, *args, **kwargs)
+
+		jobs.request_check()
+		frappe.db.commit()
+		check = problems._check_once
+		with patch.object(problems, "sync_detected_problems", side_effect=collect), patch.object(
+			type(frappe.local.db), "exists", enabled
+		):
+			self.assertEqual(self.run_next(check)["created"], 1)
+			self.assertEqual(self.run_next(check)["resolved"], 1)
+		self.assertEqual(observed, [1, 0])
+		self.assertEqual(frappe.db.count(PROBLEM, {"quelle": SOURCE}), 1)
+
+	def test_retry_only_acknowledges_original_requests(self):
+		def change():
+			with jobs._connection():
+				jobs.request_check()
+				frappe.db.commit()
+			raise frappe.db.OperationalError(1020, "conflict")
+
+		jobs.request_check()
+		frappe.db.commit()
+		attempts = iter([change, lambda: sync([FINDING])])
+		self.run_next(lambda: next(attempts)())
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 1)
+		self.assertEqual(self.queue.count, 1)
+		self.run_next(lambda: sync([]))
+		frappe.db.rollback()
+		self.assertEqual(frappe.db.count(jobs.REQUEST), 0)
+
+	def test_connection_preserves_user(self):
+		user = frappe.session.user
+		try:
+			frappe.set_user("Guest")
+			with jobs._connection():
+				self.assertEqual(frappe.session.user, "Guest")
+			self.assertEqual(frappe.session.user, "Guest")
+		finally:
+			frappe.set_user(user)

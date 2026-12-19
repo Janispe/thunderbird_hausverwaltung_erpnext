@@ -411,12 +411,22 @@ def sync_account(account_name: str) -> dict[str, Any]:
 		if not account.tag_sync_completed:
 			tag_summary = backfill_account_tags(account, provider, folders, tag_context)
 		problem_summary: dict[str, Any] = {}
+		point = "archive_check_" + frappe.generate_hash(length=12)
+		frappe.db.savepoint(point)
 		try:
 			from .problems import check_archive_problems
 
 			problem_summary = check_archive_problems()
-		except Exception:
+		except Exception as exc:
+			from .problem_jobs import is_conflict, request_check
+
+			# Never repeat provider operations. A deadlock can invalidate the
+			# whole transaction, in which case the savepoint error must escape.
+			frappe.db.rollback(save_point=point)
+			if is_conflict(exc):
+				request_check()
 			frappe.log_error(frappe.get_traceback(), "Mail-Archiv-Probleme konnten nicht geprüft werden")
+		frappe.db.release_savepoint(point)
 		return {
 			"status": "success",
 			"stored": stored,
